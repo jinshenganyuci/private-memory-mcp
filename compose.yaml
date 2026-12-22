@@ -1,0 +1,22 @@
+services:
+  vault:
+    image: ${PM_IMAGE:-private-memory-mcp:1.0.1}
+    pull_policy: never
+    restart: unless-stopped
+    user: "${PM_UID:-24378}:${PM_UID:-24378}"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    stop_grace_period: 60s
+    environment:
+      PM_HOSTS: "${PM_HOST:?Specify LAN IP}:${PM_PORT:-18849},127.0.0.1:8787"
+    ports:
+      - "${PM_HOST:?Specify LAN IP}:${PM_PORT:-18849}:8787"
+    tmpfs: ["/tmp:mode=1777,nosuid,nodev,noexec"]
+    volumes:
+      - ./data:/app/data
+      - ./backups:/app/backups
+      - ./secrets:/app/secrets:ro
+    logging:
+      driver: json-file
+      options: {max-size: "4m", max-file: "3"}

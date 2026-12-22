@@ -1,0 +1,16 @@
+.env*
+.local/
+node_modules/
+dist/
+data/
+backups/
+secrets/
+access/
+*.sqlite*
+*.token
+token
+*.key
+*.crt
+*.log
+.DS_Store
+__pycache__/

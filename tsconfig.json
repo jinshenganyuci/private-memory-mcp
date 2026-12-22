@@ -1,0 +1,1 @@
+{"compilerOptions":{"module":"NodeNext","target":"ES2023","strict":true,"outDir":"dist","rootDir":"src","esModuleInterop":true,"types":["node"],"skipLibCheck":true},"include":["src/**/*.ts"]}
