@@ -3,8 +3,9 @@ import { createHash, randomBytes, scrypt, timingSafeEqual } from 'node:crypto'
 import { createReadStream, readFileSync, readdirSync } from 'node:fs'
 import { join, extname } from 'node:path'
 import { z } from 'zod'
-import { id, version, draft, query, Problem } from './contract.js'
+import { id, version, draft, query, Problem, MAX_FILE } from './contract.js'
 import { Store } from './store.js'
+import { Uploads, renderImage } from './media.js'
 import { registerMcp } from './mcp.js'
 import { Snapshots } from './snapshots.js'
 
@@ -42,6 +43,7 @@ export function createApp(opts:Options) {
   const app=Fastify({logger:false,bodyLimit:38*1024*1024,requestTimeout:120_000, ...(opts.tls?{https:opts.tls}:{})}) as unknown as FastifyInstance
   const store=new Store(opts.data,opts.key)
   const snapshots=new Snapshots(store.db,opts.backups)
+  const uploads=new Uploads()
   const sessions=new Map<string,number>(), failures=new Map<string,{time:number,n:number}>()
   const valid=(s:string,digest:Buffer)=>s.length>0 && s.length<257 && timingSafeEqual(digest,hash(s))
   function bad(ip:string){
@@ -54,7 +56,7 @@ export function createApp(opts:Options) {
     for (const [key,time] of sessions) if(time<=Date.now()) sessions.delete(key)
     for (const [ip,prev] of failures) if(Date.now()-prev.time>=60000) failures.delete(ip)
   },60000).unref()
-  app.addHook('onClose',async()=>{clearInterval(timer);await snapshots.close();store.close()})
+  app.addHook('onClose',async()=>{clearInterval(timer);uploads.close();await snapshots.close();store.close()})
   app.addHook('onReady',async()=>{if(opts.autoBackup)snapshots.start()})
   app.addHook('onRequest',async(req,rep)=>{
     rep.headers({'Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer','Cross-Origin-Resource-Policy':'same-origin',
@@ -62,10 +64,11 @@ export function createApp(opts:Options) {
     const path=req.routeOptions.url
     const host=req.headers.host?.toLowerCase(), origin=req.headers.origin
     if (!host || !opts.hosts.includes(host) || (origin!==undefined && origin!== (opts.tls?'https://':'http://')+host)) throw new Problem(403,'访问地址或来源不受信任')
-    if(path!=='/mcp' && !path?.startsWith('/api/')) return
+    const bearerRoute = path === '/mcp' || path?.startsWith('/mcp/')
+    if(!bearerRoute && !path?.startsWith('/api/')) return
     const prev=failures.get(req.ip)
     if(prev && prev.n>=15 && Date.now()-prev.time<60000) throw new Problem(429,'尝试次数过多，请稍后再试')
-    if(path==='/mcp') {
+    if(bearerRoute) {
       const auth=req.headers.authorization
       if(auth?.startsWith('Bearer ')&&valid(auth.slice(7),tokenDigest))return
       rep.header('WWW-Authenticate','Bearer realm="private-memory"')
@@ -96,7 +99,7 @@ export function createApp(opts:Options) {
   })
   app.get('/api/session',async()=>({ok:true}))
   app.post('/api/logout',async(req,rep)=>{sessions.delete(session(req));return rep.header('Set-Cookie',setSession('')).send({ok:true})})
-  app.post('/api/search',async req=>store.search(query.parse(req.body)))
+  app.post('/api/search',async req=>store.lookup(query.parse(req.body)))
   app.get('/api/entries/:id',async req=>store.get(record.parse(req.params).id))
   app.post('/api/entries',async req=>store.create(draft.parse(req.body)))
   app.post('/api/entries/:id',async req=>{
@@ -108,19 +111,44 @@ export function createApp(opts:Options) {
     const edit=z.strictObject({version,pinned:z.boolean()}).parse(req.body)
     return store.pin(record.parse(req.params).id,edit.version,edit.pinned)
   })
-  app.get('/api/entries/:id/files/:fileId',async(req,rep)=>{
+  const revisionParams=z.object({id,revision:z.coerce.number().int().positive()})
+  app.get('/api/entries/:id/history',async req=>{
+    const {limit,offset}=z.object({limit:z.coerce.number().int().min(1).max(50).optional(),offset:z.coerce.number().int().nonnegative().optional()}).parse(req.query)
+    return store.history(record.parse(req.params).id,limit,offset)
+  })
+  app.get('/api/entries/:id/history/:revision',async req=>{
+    const p=revisionParams.parse(req.params)
+    return store.revision(p.id,p.revision)
+  })
+  app.post('/api/entries/:id/history/:revision/restore',async req=>{
+    const p=revisionParams.parse(req.params)
+    return store.restoreVersion(p.id,rev.parse(req.body).version,p.revision)
+  })
+  app.addContentTypeParser('application/octet-stream',{parseAs:'buffer',bodyLimit:MAX_FILE},(_req,body,done)=>done(null,body))
+  app.post('/mcp/uploads',{bodyLimit:MAX_FILE},async req=>{
+    if(!Buffer.isBuffer(req.body))throw new Problem(415,'请以 application/octet-stream 发送原文件')
+    return uploads.stage(z.object({name:z.string()}).parse(req.query).name,req.body)
+  })
+  const fileQuery=z.object({
+    version:z.coerce.number().int().positive().optional(),download:z.string().optional(),
+    variant:z.enum(['thumbnail','preview','original']).default('original'),
+  })
+  for(const prefix of ['/api','/mcp']) app.get(prefix+'/entries/:id/files/:fileId',async(req,rep)=>{
     const p=z.object({id,fileId:id}).parse(req.params)
-    const {meta,bytes}=store.file(p.id,p.fileId)
-    const download=z.object({download:z.string().optional()}).parse(req.query).download==='1'||!meta.mime.startsWith('image/')
-    const encoded=encodeURIComponent(meta.name).replace(/['()*]/g,c=>'%'+c.charCodeAt(0).toString(16))
-    return rep.type(download?'application/octet-stream':meta.mime)
+    const options=fileQuery.parse(req.query)
+    const file=store.file(p.id,p.fileId,options.version)
+    const {mime,bytes}=await renderImage(file,options.variant)
+    const download=options.download==='1'||!mime.startsWith('image/')
+    const name=options.variant==='original'?file.meta.name:options.variant+'.webp'
+    const encoded=encodeURIComponent(name).replace(/['()*]/g,c=>'%'+c.charCodeAt(0).toString(16))
+    return rep.type(download?'application/octet-stream':mime)
       .header('Content-Disposition',(download?'attachment':'inline')+"; filename*=UTF-8''"+encoded).send(bytes)
   })
   app.post('/api/backup',async(_,rep)=>{
     const name=await snapshots.take()
     return rep.header('Content-Disposition','attachment; filename="'+name+'"').type('application/octet-stream').send(createReadStream(join(opts.backups,name)))
   })
-  registerMcp(app,store)
+  registerMcp(app,store,uploads)
   if(opts.assets) for (const file of readdirSync(opts.assets,{recursive:true,encoding:'utf8'})) {
     const type=types[extname(file)]
     if(!type || !/^[a-zA-Z0-9._/-]+$/.test(file))continue

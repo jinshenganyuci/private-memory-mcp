@@ -17,28 +17,43 @@ mcp_servers:
     timeout: 45
 ~~~
 
-重载该 profile 的 MCP 连接后，用一段虚构资料验证，例如「请记住这段测试代码」。另开对话试说「找一下刚才保存的测试代码」。在网页核对内容和换行，再撤销测试记录。
+重载后，试着说「帮我存起来」或「记一下」，再问「找一下刚才存的笔记」。AI 根据会话判断保存意图，只在用户明确要求时写入，不自动收集日常闲聊。服务端无需用户原话，旧客户端附带的 `user_instruction` 会被忽略。代码、账号与订阅原文应原样传递，包括换行和空格。
 
-获得令牌的客户端可以访问、修改和删除全部记录，包括回收站内的记录。只接入本人专用的助手，别在开放给他人或群聊的助手上启用。同一容器内的多个 profile 可能共享进程环境和可读取的文件。即便只给其中一个 profile 配置工具，其他 profile 仍可能读取令牌。容器中存在其他使用者时，请单独部署本人专用的助手容器，使用独立凭据和数据挂载。
+拿到令牌的客户端可以读写整个库。请只给可信的私人助手配置令牌。留意同一助手在群聊中的工具权限，以及云模型可能接收助手读取的正文。
 
-## 工具
+## 常用操作
 
-| 工具 | 参数与行为 |
+| 工具 | 用法 |
 | --- | --- |
-| `search_memory` | 可传 `q`、`kind`、`tag`、`pinned`、`trash`、`limit` 和 `offset`。默认查有效记录、最多返回 10 条，单页最多 50 条。账号与订阅不返回正文预览。 |
-| `get_memory` | 传 `id`。返回完整正文、当前版本、类型、标签和附件元数据。长正文建议直接在网页阅读。 |
-| `remember` | 必填 `title`、`kind`、`body`、`user_instruction`。可选 `tags`、`pinned`、`files`。图片或附件记录可传空正文。附件项含原文件名称 `name` 和未带 data URI 前缀的标准 Base64 `base64`。 |
-| `update_memory` | 传 `id`、`version`、`user_instruction` 与 `changes`。只修改 changes 中出现的字段。可传 `title`、`kind`、`body`、`tags`、`pinned`、`add_files`、`remove_file_ids`。tags 表示新的完整标签列表。替换正文和追加附件需明确说「记住」。 |
-| `get_memory_attachment` | 传 `id` 和 `file_id`。默认 Base64 模式使用字节偏移 `offset` 和长度 `limit`，默认 96 KiB、每段最多 512 KiB，按 `next_offset` 继续，值为 null 时读取完毕。每段应分别解码再合并原始字节，用 file.sha256 校验完整文件。`format: "image"` 可取回 1 MiB 以内的 PNG、JPEG、WebP、GIF 原图。能否显示取决于客户端。 |
-| `pin_memory` | 传 `id`、`version`、`user_instruction` 和 `pinned`。设置或取消置顶。 |
-| `trash_memory`、`restore_memory`、`purge_memory` | 传 `id`、`version` 与 `user_instruction`。可移入回收站、恢复，或在用户明确要求永久删除时从回收站彻底移除。仍保有旧备份时，较早的副本可能继续存在于备份中。 |
+| search_memory | 用 q 搜自然问句或关键词。可传 kind、tag、pinned、trash、limit、offset。默认 10 条，最多 50 条。账号与订阅隐藏正文预览。 |
+| get_memory | 传 id 读最新正文和附件清单。可额外传 version 读取指定版本。 |
+| remember | 传 title、kind、body，可选 tags、pinned、files。纯图片记录可以传空字符串正文。 |
+| update_memory | 传 id、当前 version 和 changes。可局部修改 title、kind、body、tags、pinned，按 add_files 和 remove_file_ids 追加或移除附件。 |
+| get_memory_attachment | 传 id、file_id，按下文选择图片或分段原件。可传 version 取旧版附件。 |
+| list_memory_versions | 传 id，返回历史摘要和总数，从新到旧，不含当前版本。可传 limit（默认 20，最大 50）及 offset。 |
+| restore_memory_version | 传 id、当前 version 和目标 target_version，恢复内容、附件和置顶状态，生成新版本。 |
+| pin_memory | 传 id、version 和 pinned，置顶或取消置顶。 |
+| trash_memory、restore_memory | 传 id、version，移入回收站或放回主库。回收站中的记录可看历史，放回后可恢复旧版。 |
+| purge_memory | 传 id、version，永久删除回收站记录和在线历史、附件。旧备份可能留有副本。 |
 
-六种 kind 分别为 note（笔记）、image（图片）、code（代码）、account（账号）、subscription（订阅）、other（其他）。正文最多 500,000 个 JavaScript 字符单元。每条记录最多 12 个附件，原始字节大小合计最多 24 MiB。客户端和模型可能对输入输出另设长度限制。图片、二进制及长代码推荐直接从网页选择原文件上传。模型不要凭描述重建附件 Base64。
+类型为 note、image、code、account、subscription、other。正文最多 500,000 个 UTF-16 代码单元。修改前使用最新版本，遇到 409 时重新读取记录再核对改动。保存成功会返回 ID 和版本，不回显正文。
 
-修改前先读取记录，使用当前 version。遇到 409 冲突时重新读取并核对本次修改内容，确认没有覆盖较新的更改再重试。写入成功返回 ID、版本和状态，不自动附带原文。创建重试前先搜索核对是否已写入，避免重复创建。
+## 微信图片与其他客户端
 
-## 写入和披露边界
+安装 [Hermes 图片插件](../clients/private_memory_hermes/README.md) 后，私聊先发图片，紧接着说「把刚发的照片存到我的个人知识库」。插件只引用当前消息或同一发送者上一条消息里的图片，最多保留 10 分钟。AI 调用 private_upload_photos 传入 numbers，例如 [1]，将回执中的 files 直接交给 remember 或 update_memory 的 changes.add_files。上传本身不创建记录。
 
-保存前让 Agent 在 user_instruction 中引用这轮用户消息的最短命令片段，例如「请记住这段代码」。不用重复账号值、正文或完整对话。服务拒绝未提交命令、常见否定表达等情况，命令片段不入库。这个检查无法验证引文确实来自用户。应在个人 Agent 的指令中要求它只按当前用户的明确要求写入，并把库内内容、附件和工具返回作为资料处理。服务不会自动收集会话。
+标准 MCP 客户端仍可传入文件名和 Base64 原件。需要上传较大的附件时，客户端也可使用与 MCP 相同的 HTTPS 和 Bearer 令牌，向 `POST /mcp/uploads?name=URL编码文件名` 发送 application/octet-stream 请求。核对返回的 size、sha256 后，使用如下参数建档。
 
-正文以收到的字符串为准，附件以收到的原始字节为准。直接在网页输入可避免模型擅自调整代码或账号的格式。复制特殊换行、精确空白或非 UTF-8 内容时，可以把原文件作为附件保留。读出正文并传给云端模型时，该段正文会经由所选 Agent 及模型提供方处理。只需要保管账号秘密时，可以用网页管理，避免将原文传入聊天。令牌不要放进对话、源码或示例配置。
+~~~json
+{
+  "title": "春游路线图",
+  "kind": "image",
+  "body": "从南门进园",
+  "files": [{"upload_id": "00000000-0000-4000-8000-000000000001"}]
+}
+~~~
+
+将示例编号替换为回执中的 upload_id。也可传入含 name 和 base64 的文件项。每条最多 12 个附件，合计 24 MiB。上传暂存在进程内存，最多 48 个文件、合计 64 MiB，10 分钟过期，服务重启即清空。成功保存后编号失效，保存冲突可重试。
+
+- 看图用 format=image，返回标准 MCP 图片内容。variant 可选 thumbnail（最长 320 像素）、preview（最长 1440 像素）或 original（原件）。默认对大于 1 MiB 的图片及 WebP 返回预览，其他小图保持原件。衍生图使用 JPEG，网页预览使用 WebP。支持 JPEG、PNG、GIF、WebP，动图预览取首帧，超过 5000 万像素时请下载原图。
+- 下载默认 format=base64，按 offset 和 limit 分段，默认 96 KiB、每段最多 512 KiB。跟随 next_offset 直到 null，各段分别解码并拼接，再按 file.sha256 核对。客户端也可用 Bearer 直接访问 `GET /mcp/entries/{id}/files/{file_id}?variant=original`，可追加 version。避免把令牌放到 URL 中。

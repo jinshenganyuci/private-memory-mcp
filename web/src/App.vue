@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import {computed, onMounted,onBeforeUnmount,ref,watch} from 'vue'
 import {Archive,ArrowRight,BookOpen,ChevronLeft,ChevronRight,CodeXml,Download,Eye,EyeOff,FileText,Folder,Hash,Image as Picture,KeyRound,LayoutGrid,List,LoaderCircle,LockKeyhole,Menu,Paperclip,Pin,Plus,ReceiptText,RefreshCw,Search,ShieldCheck,Trash2,X} from 'lucide-vue-next'
-import type {Kind,Summary,Result} from '../../src/contract.js'
-import {api} from './api'
+import type {Kind,Result,Summary} from '../../src/contract.js'
+import {api,attachmentUrl,canPreview} from './api'
 import EntrySheet from './EntrySheet.vue'
 const categories={
   note:{name:'笔记',icon:FileText},image:{name:'图片',icon:Picture},code:{name:'代码',icon:CodeXml},
@@ -18,6 +18,7 @@ const selected=computed(()=>kinds.find(k=>k===view.value))
 const title=computed(()=>tag.value?'# '+tag.value:nav[view.value].name)
 const first=computed(()=>!q.value && !tag.value && view.value==='all' && data.value?.counts.all===0)
 const limit=30
+const failedThumbnails=ref(new Set<string>())
 let generation=0, delay:number|undefined
 const fmt=new Intl.DateTimeFormat('zh-CN',{month:'short',day:'numeric',year:'numeric'})
 function displayTime(t:string){
@@ -25,10 +26,17 @@ function displayTime(t:string){
   if(d.toDateString()===now.toDateString())return '今天 '+d.toTimeString().slice(0,5)
   return fmt.format(d)
 }
-function preview(x:Summary){return x.kind==='image'?x.files.find(f=>f.mime.startsWith('image/')):undefined}
+const thumbnails=computed(()=>new Map((data.value?.items??[]).flatMap(entry=>{
+  const file=entry.kind==='image'?entry.files.find(f=>canPreview(f.mime)&&!failedThumbnails.value.has(f.id)):undefined
+  return file ? [[entry.id,{url:attachmentUrl(entry.id,file.id,'thumbnail'),id:file.id}] as const] : []
+})))
+function thumbnailFailed(event:Event){
+  const id=(event.currentTarget as HTMLImageElement).dataset.fileId
+  if(id) failedThumbnails.value.add(id)
+}
 function reset(){
   generation++; clearTimeout(delay); menu.value=false; dialog.value?.close();sheet.value=undefined; data.value=undefined
-  unlocked.value=false;token.value='';show.value=false;q.value='';tag.value='';page.value=0;view.value='all';error.value='';loading.value=false
+  unlocked.value=false;token.value='';show.value=false;q.value='';tag.value='';page.value=0;view.value='all';error.value='';loading.value=false;failedThumbnails.value.clear()
 }
 function message(e:unknown){error.value=e instanceof Error?e.message:'网络异常，请重试'}
 async function login(){
@@ -114,7 +122,7 @@ onBeforeUnmount(()=>{window.removeEventListener('locked',reset);window.removeEve
     <main class="workspace">
       <header class="top">
         <button class="mobile" aria-label="打开菜单" @click="menu=true"><Menu :size="22"/></button>
-        <div class="find"><Search :size="19"/><input id="search" v-model="q" placeholder="搜索标题、正文、标签或文件名" aria-label="搜索资料" autocomplete="off" maxlength="200" spellcheck="false" @keydown.esc="q=''"/><button v-if="q" @click="q=''" aria-label="清空搜索"><X :size="16"/></button><kbd v-else>/</kbd></div>
+        <div class="find"><Search :size="19"/><input id="search" v-model="q" placeholder="搜索资料，可以直接描述要找的内容" aria-label="搜索资料" autocomplete="off" maxlength="200" spellcheck="false" @keydown.esc="q=''"/><button v-if="q" @click="q=''" aria-label="清空搜索"><X :size="16"/></button><kbd v-else>/</kbd></div>
         <button id="new-entry" class="action" @click="create()"><Plus :size="19"/>新建<span>资料</span></button>
       </header>
       <section class="desk">
@@ -124,20 +132,20 @@ onBeforeUnmount(()=>{window.removeEventListener('locked',reset);window.removeEve
         <p v-if="error" class="alert" role="alert">{{error}}</p>
         <div v-if="first" class="empty intro">
           <div class="empty-illustration"><div><Picture :size="30"/></div><div><FileText :size="36"/></div><div><CodeXml :size="30"/></div></div>
-          <h2>从第一条资料开始</h2><p>选择想保存的内容，或让助手在你说「记住」时写入。</p>
+          <h2>从第一条资料开始</h2><p>选择想保存的内容，或请你的助手帮你存到私人库。</p>
           <div class="choices"><button v-for="key in kinds" :key="key" :data-kind="key" @click="create(key)"><component :is="nav[key].icon" :size="23"/>{{nav[key].name}}</button></div>
         </div>
         <div v-else-if="data && !data.total" class="empty">
           <component :is="q?Search:nav[view].icon" :size="32"/>
           <h2>{{q?'没有找到匹配的资料':view==='trash'?'回收站是空的':view==='pinned'?'还没有置顶资料':'这里还没有资料'}}</h2>
-          <button v-if="q" class="link" @click="q=''">清空搜索</button><button v-else class="link" @click="select('all')">查看全部资料</button>
+          <p v-if="q">试试简短的关键词，或换个说法。</p><button v-if="q" class="link" @click="q=''">清空搜索</button><button v-else class="link" @click="select('all')">查看全部资料</button>
         </div>
         <div v-else class="records" :class="mode">
           <article v-for="entry in data?.items" :key="entry.id" :data-kind="entry.kind">
             <button class="open" @click="sheet={id:entry.id}">
               <span class="kind"><component :is="nav[entry.kind].icon" :size="17"/><span>{{nav[entry.kind].name}}</span></span>
               <span class="summary"><strong>{{entry.title}}</strong>
-                <img v-if="preview(entry)" loading="lazy" alt="" :src="'/api/entries/'+entry.id+'/files/'+preview(entry)!.id"/>
+                <img v-if="mode==='grid' && thumbnails.has(entry.id)" loading="lazy" decoding="async" alt="" :src="thumbnails.get(entry.id)!.url" :data-file-id="thumbnails.get(entry.id)!.id" @error="thumbnailFailed"/>
                 <span v-else-if="entry.kind==='account'||entry.kind==='subscription'" class="hiddenText"><LockKeyhole :size="13"/>正文已收起</span>
                 <span v-else-if="entry.preview" class="excerpt">{{entry.preview}}</span>
               </span>
@@ -151,6 +159,6 @@ onBeforeUnmount(()=>{window.removeEventListener('locked',reset);window.removeEve
       </section>
     </main>
     <EntrySheet v-if="sheet" :entry-id="sheet.id" :initial-kind="sheet.kind" :initial-tag="sheet.tag" @changed="refresh" @close="sheet=undefined"/>
-    <dialog class="backup" ref="dialog"><BookOpen :size="26"/><h2>下载加密备份</h2><p>包含正文、附件和回收站里的资料。恢复时需要单独保管的密钥文件 recovery.key。</p><p>服务每天自动备份一次，保留最近 7 份。下载的副本由你保管。</p><div><button @click="dialog?.close()">关闭</button><button class="action" :disabled="exporting" @click="backup"><LoaderCircle class="spin" v-if="exporting" :size="16"/>{{exporting?'正在备份':'下载备份'}}</button></div></dialog>
+    <dialog class="backup" ref="dialog"><BookOpen :size="26"/><h2>下载加密备份</h2><p>包含正文、附件、版本历史和回收站里的资料。恢复时需要单独保管的密钥文件 recovery.key。</p><p>服务每天自动备份一次，保留最近 7 份。下载的副本由你保管。</p><div><button @click="dialog?.close()">关闭</button><button class="action" :disabled="exporting" @click="backup"><LoaderCircle class="spin" v-if="exporting" :size="16"/>{{exporting?'正在备份':'下载备份'}}</button></div></dialog>
   </div>
 </template>

@@ -15,5 +15,5 @@ const app=createApp({data:'data',backups:'backups',assets:'dist/public',key,host
   tokenHash:secret('token.sha256').toString('ascii').trim(),webHash:webHash(),tls:{key:secret('server.key'),cert:secret('server.crt')}})
 key.fill(0)
 await app.listen({host:'0.0.0.0',port:8787})
-console.log('私人记忆库 1.0.1 已启动')
+console.log('私人记忆库 1.1.0 已启动')
 for(const signal of ['SIGTERM','SIGINT'])process.once(signal,async()=>{await app.close()})

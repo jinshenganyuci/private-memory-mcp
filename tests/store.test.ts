@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import { backup } from 'node:sqlite'
 import { test, type TestContext } from 'node:test'
 import { MAX_FILE, type Draft } from '../src/contract.js'
+import { SemanticSearch } from '../src/search.js'
 import { Store } from '../src/store.js'
 
 const example = (overrides: Partial<Draft> = {}): Draft => ({
@@ -108,6 +109,7 @@ test('版本拒绝过期改动，回收恢复，彻底删除移除附件', t => 
   assert.equal(store.search({ trash: true }).total, 0)
   assert.throws(() => store.get(original.id), { status: 404 })
   assert.equal(store.db.prepare('SELECT count(*) AS n FROM files').get()?.n, 0)
+  assert.equal(store.db.prepare('SELECT count(*) AS n FROM entry_history').get()?.n, 0)
 })
 
 test('附件范围与编码验证，失败回滚整个写入', t => {
@@ -122,10 +124,39 @@ test('附件范围与编码验证，失败回滚整个写入', t => {
   assert.throws(() => store.create(example({ files: Array.from({ length: 13 }, () => image) })), { status: 400 })
   const drafts = [{ name: 'large-1.bin', base64: Buffer.alloc(MAX_FILE - 1, 90).toString('base64') }, { name: 'large-2.bin', base64: 'AAE=' }]
   assert.throws(() => store.create(example({ files: drafts })), { status: 413 })
+  assert.throws(() => store.update(original.id, original.version, example({ files: drafts })), { status: 413 })
   assert.equal(store.search({}).total, 1)
+  assert.deepEqual(store.get(original.id), original)
+  assert.deepEqual(store.history(original.id), { items: [], total: 0 })
   assert.equal(store.db.prepare('SELECT count(*) AS n FROM files').get()?.n, 1)
   const edited = store.update(original.id, original.version, example({ files: [{ name: 'fake.jpg', base64: 'PHN2Zy8+' }] }))
   assert.throws(() => store.file(original.id, original.files[0].id), { status: 404 })
+  assert.deepEqual(store.file(original.id, original.files[0].id, original.version).bytes, png)
   assert.equal(store.file(edited.id, edited.files[0].id).meta.mime, 'application/octet-stream')
-  assert.equal(store.db.prepare('SELECT count(*) AS n FROM files').get()?.n, 1)
+  assert.equal(store.db.prepare('SELECT count(*) AS n FROM files').get()?.n, 2)
+})
+
+
+test('可选语义召回与本地结果合并，过滤私人字段，等待时不返回已改变的资料', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'private-memory-hybrid-'))
+  const requests: string[][] = []
+  const search = new SemanticSearch({
+    enabled: true, baseUrl: 'https://embedding.invalid/v1', model: 'fixture',
+    transport: async (_url, request) => {
+      requests.push(request.input)
+      return { data: request.input.map((_, index) => ({ index, embedding: [1, 0] })) }
+    },
+  })
+  const store = new Store(root, randomBytes(32), search)
+  t.after(() => { store.close(); rmSync(root, { recursive: true, force: true }) })
+  const recipe = store.create(example({ title: '番茄炒蛋', body: '私密正文', tags: ['厨房'] }))
+  store.create(example({ kind: 'account', title: '账户测试', body: '只支持本地查询' }))
+  assert.equal((await store.lookup({ q: '本地查询', kind: 'account' })).total, 1)
+  assert.equal(requests.length, 0)
+  assert.equal(store.search({ q: '晚餐吃啥' }).total, 0)
+  assert.equal((await store.lookup({ q: '晚餐吃啥' })).items[0].id, recipe.id)
+  assert.deepEqual(requests, [['晚餐吃啥', '番茄炒蛋\n厨房']])
+  const pending = store.lookup({ q: '晚餐吃啥' })
+  store.update(recipe.id, recipe.version, example({ title: '火星探测' }))
+  assert.equal((await pending).total, 0)
 })

@@ -1,0 +1,4 @@
+name: private_memory_hermes
+version: 1.1.0
+description: '将本次或紧邻上一条私聊中的图片交给私人知识库。'
+author: 'private-memory-mcp'

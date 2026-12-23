@@ -1,6 +1,6 @@
 services:
   vault:
-    image: ${PM_IMAGE:-private-memory-mcp:1.0.1}
+    image: ${PM_IMAGE:-private-memory-mcp:1.1.0}
     pull_policy: never
     restart: unless-stopped
     user: "${PM_UID:-24378}:${PM_UID:-24378}"
@@ -10,6 +10,12 @@ services:
     stop_grace_period: 60s
     environment:
       PM_HOSTS: "${PM_HOST:?Specify LAN IP}:${PM_PORT:-18849},127.0.0.1:8787"
+      PRIVATE_MEMORY_EMBEDDING_ENABLED: "${PRIVATE_MEMORY_EMBEDDING_ENABLED:-false}"
+      PRIVATE_MEMORY_EMBEDDING_BASE_URL: "${PRIVATE_MEMORY_EMBEDDING_BASE_URL:-}"
+      PRIVATE_MEMORY_EMBEDDING_MODEL: "${PRIVATE_MEMORY_EMBEDDING_MODEL:-}"
+      PRIVATE_MEMORY_EMBEDDING_API_KEY: "${PRIVATE_MEMORY_EMBEDDING_API_KEY:-}"
+      PRIVATE_MEMORY_EMBEDDING_ALLOW_HTTP: "${PRIVATE_MEMORY_EMBEDDING_ALLOW_HTTP:-false}"
+      PRIVATE_MEMORY_EMBEDDING_MIN_SIMILARITY: "${PRIVATE_MEMORY_EMBEDDING_MIN_SIMILARITY:-0.58}"
     ports:
       - "${PM_HOST:?Specify LAN IP}:${PM_PORT:-18849}:8787"
     tmpfs: ["/tmp:mode=1777,nosuid,nodev,noexec"]

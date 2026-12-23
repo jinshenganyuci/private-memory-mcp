@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
+import sharp from 'sharp'
 import { createApp } from '../src/app.js'
 import type { Entry } from '../src/contract.js'
 import { Store } from '../src/store.js'
@@ -222,4 +223,134 @@ test('静态网页仅提供构建资源，私有文件无法通过静态路由�
     assert.equal(response.statusCode, 404, path)
     assert.doesNotMatch(response.body, /fixture-not-public|SQLite format/)
   }
+})
+
+test('二进制上传和下载独立校验 Bearer；保存成功才消费附件回执', async t => {
+  const { app, authorization, baseHeaders, login, mcp } = fixture(t)
+  const cookie = await login()
+  const width = 900, height = 650
+  const large = await sharp(randomBytes(width * height * 3), { raw: { width, height, channels: 3 } }).png().toBuffer()
+  assert.ok(large.length > 1024 * 1024)
+  const name = '大图样例 +1.png'
+  const sha256 = createHash('sha256').update(large).digest('hex')
+  function stage(headers: Record<string, string>, fileName = name, payload = large) {
+    return app.inject({
+      method: 'POST', url: '/mcp/uploads?name=' + encodeURIComponent(fileName),
+      headers: { host, 'content-type': 'application/octet-stream', ...headers }, payload,
+    })
+  }
+  for (const headers of [{}, { cookie }, { authorization: 'Bearer wrong-fixture-token' }] as Record<string, string>[]) {
+    assert.equal((await stage(headers, name, png)).statusCode, 401)
+  }
+  assert.equal((await stage({ authorization, host: 'elsewhere.test' }, name, png)).statusCode, 403)
+  assert.equal((await stage({ authorization, origin: 'http://elsewhere.test' }, name, png)).statusCode, 403)
+  assert.equal((await stage({ authorization }, '../bad.png', png)).statusCode, 400)
+  const upload = await stage({ authorization })
+  assert.ok(upload.statusCode === 200 || upload.statusCode === 201, upload.body)
+  const { upload_id, ...metadata } = upload.json()
+  assert.match(upload_id, /^[a-f0-9-]{36}$/iu)
+  assert.deepEqual(metadata, { name, size: large.length, sha256 })
+  assert.equal(upload.headers['cache-control'], 'no-store')
+
+  async function call(tool: string, args: Record<string, unknown>) {
+    const response = await mcp('tools/call', { name: tool, arguments: args }, { authorization })
+    assert.equal(response.statusCode, 200)
+    return response.json().result
+  }
+  const draft = { title: '云盘订阅续费验收', kind: 'image', body: '合成图片验收', files: [{ upload_id }] }
+  const saved = (await call('remember', draft)).structuredContent
+  assert.ok(saved.id)
+  assert.equal((await call('remember', draft)).isError, true)
+  const search = (await call('search_memory', { q: '帮我找一下之前记过的网盘续订' })).structuredContent
+  assert.equal(search.items[0].id, saved.id)
+  const current: Entry = (await call('get_memory', { id: saved.id })).structuredContent
+  const [largeFile] = current.files
+  assert.equal(largeFile.name, name)
+  assert.equal(largeFile.size, large.length)
+  assert.equal(largeFile.sha256, sha256)
+  const rawUrl = '/mcp/entries/' + saved.id + '/files/' + largeFile.id
+  const download = (path: string, headers: Record<string, string>) => app.inject({ method: 'GET', url: path, headers: { host, ...headers } })
+  for (const headers of [{}, { cookie }, { authorization: 'Bearer wrong-fixture-token' }] as Record<string, string>[]) {
+    const blocked = await download(rawUrl + '?variant=original', headers)
+    assert.equal(blocked.statusCode, 401)
+    assert.notDeepEqual(blocked.rawPayload, large)
+  }
+  const raw = await download(rawUrl + '?variant=original', { authorization })
+  assert.equal(raw.statusCode, 200)
+  assert.equal(raw.headers['cache-control'], 'no-store')
+  assert.deepEqual(raw.rawPayload, large)
+
+  const extraUpload = await stage({ authorization }, '后加附件.png', png)
+  assert.ok(extraUpload.statusCode === 200 || extraUpload.statusCode === 201, extraUpload.body)
+  const extra = { upload_id: extraUpload.json().upload_id }
+  const changes = { remove_file_ids: [largeFile.id], add_files: [extra] }
+  const stale = await call('update_memory', { id: saved.id, version: current.version + 1, changes })
+  assert.equal(stale.isError, true)
+  assert.equal(JSON.parse(stale.content[0].text).status, 409)
+  const edited = (await call('update_memory', { id: saved.id, version: current.version, changes })).structuredContent
+  assert.equal(edited.version, current.version + 1)
+  assert.equal((await call('update_memory', { id: saved.id, version: edited.version, changes: { add_files: [extra] } })).isError, true)
+  assert.equal((await download(rawUrl + '?variant=original', { authorization })).statusCode, 404)
+  const historic = await download(rawUrl + '?variant=original&version=' + current.version, { authorization })
+  assert.equal(historic.statusCode, 200)
+  assert.deepEqual(historic.rawPayload, large)
+  const webUrl = '/api/entries/' + saved.id + '/files/' + largeFile.id + '?version=' + current.version
+  assert.equal((await download(webUrl, { authorization })).statusCode, 401)
+  const thumbnail = await download(webUrl + '&variant=thumbnail', { cookie })
+  assert.equal(thumbnail.statusCode, 200)
+  assert.equal(thumbnail.headers['content-type'], 'image/webp')
+  assert.ok((await sharp(thumbnail.rawPayload).metadata()).width <= 320)
+  const webOriginal = await download(webUrl + '&variant=original&download=1', { cookie, ...baseHeaders })
+  assert.equal(webOriginal.statusCode, 200)
+  assert.match(String(webOriginal.headers['content-disposition']), /^attachment;/u)
+  assert.deepEqual(webOriginal.rawPayload, large)
+})
+
+test('网页版历史只向当前会话显示，恢复检查并发版本并生成新版本', async t => {
+  const { app, authorization, baseHeaders, login } = fixture(t)
+  const cookie = await login()
+  const headers = { ...baseHeaders, cookie }
+  const created = await app.inject({ method: 'POST', url: '/api/entries', headers, payload: entryInput })
+  assert.equal(created.statusCode, 200, created.body)
+  const saved: Entry = created.json()
+  const entryUrl = '/api/entries/' + saved.id
+  const historyUrl = entryUrl + '/history'
+  const revisionUrl = historyUrl + '/' + saved.version
+  for (const url of [historyUrl, revisionUrl]) {
+    for (const noSession of [{ host }, { host, authorization }]) {
+      assert.equal((await app.inject({ method: 'GET', url, headers: noSession })).statusCode, 401)
+    }
+  }
+  const empty = await app.inject({ method: 'GET', url: historyUrl, headers })
+  assert.equal(empty.statusCode, 200)
+  assert.deepEqual(empty.json(), { items: [], total: 0 })
+  const edit = await app.inject({
+    method: 'POST', url: entryUrl, headers, payload: { ...entryInput, title: '新版', body: '新版正文', files: [], version: saved.version },
+  })
+  assert.equal(edit.statusCode, 200, edit.body)
+  const current: Entry = edit.json()
+  const list = await app.inject({ method: 'GET', url: historyUrl + '?offset=0&limit=1', headers })
+  assert.equal(list.statusCode, 200, list.body)
+  assert.equal(list.json().total, 1)
+  assert.equal(list.json().items[0].version, saved.version)
+  assert.equal(list.json().items[0].body, undefined)
+  const past = await app.inject({ method: 'GET', url: revisionUrl, headers })
+  assert.equal(past.statusCode, 200)
+  assert.deepEqual(past.json(), saved)
+  const restore = (version: number, requestHeaders: Record<string, string>) => app.inject({
+    method: 'POST', url: revisionUrl + '/restore', headers: requestHeaders, payload: { version },
+  })
+  assert.equal((await restore(current.version, { host, cookie })).statusCode, 403)
+  assert.equal((await restore(current.version, { ...baseHeaders, authorization })).statusCode, 401)
+  assert.equal((await restore(saved.version, headers)).statusCode, 409)
+  const restored = await restore(current.version, headers)
+  assert.equal(restored.statusCode, 200, restored.body)
+  const newVersion: Entry = restored.json()
+  assert.equal(newVersion.version, current.version + 1)
+  assert.equal(newVersion.title, saved.title)
+  assert.equal(newVersion.body, originalBody)
+  assert.deepEqual(newVersion.files, saved.files)
+  const last = await app.inject({ method: 'GET', url: historyUrl + '/' + current.version, headers })
+  assert.equal(last.statusCode, 200)
+  assert.deepEqual(last.json(), current)
 })
